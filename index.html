@@ -31,13 +31,32 @@
   .field { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
   .field label { flex: 1; font-size: 17px; }
   .field button { width: 48px; height: 48px; font-size: 26px; line-height: 1; }
-  .field input {
+  .field input, .step input {
     width: 74px; height: 48px; text-align: center; font-family: inherit; font-size: 22px; font-weight: 700;
     color: #fff; background: transparent; border: 0; border-bottom: 2px solid #4a564e; border-radius: 0;
     font-variant-numeric: tabular-nums; appearance: textfield; -moz-appearance: textfield;
   }
-  .field input::-webkit-inner-spin-button { display: none; }
-  .field input:focus { outline: none; border-color: #fff; }
+  .field input::-webkit-inner-spin-button, .step input::-webkit-inner-spin-button { display: none; }
+  .field input:focus, .step input:focus { outline: none; border-color: #fff; }
+  #next { text-align: center; min-height: 1.4em; font-size: 18px; opacity: .85; }
+  .tabs { display: flex; gap: 8px; margin: 10px 0 12px; }
+  .tabs button { flex: 1; min-height: 48px; border: 2px solid transparent; font-weight: 600; }
+  .tabs button[aria-selected=true] { border-color: #fff; }
+  .block { background: #1a201c; border-radius: 16px; padding: 12px; }
+  .head { display: flex; align-items: center; gap: 8px; }
+  .head b { flex: 1; font-size: 18px; }
+  .head button { min-height: 44px; padding: 0 12px; font-size: 15px; }
+  .step { display: flex; align-items: center; gap: 6px; padding: 4px 0; }
+  .step .kind { flex: 1; min-width: 74px; min-height: 48px; font-weight: 600; }
+  body[data-phase=idle] .kind[data-kind=work] { background: #0b6b35; }
+  body[data-phase=idle] .kind[data-kind=rest] { background: #1b4f91; }
+  .step button:not(.kind) { width: 44px; height: 48px; font-size: 24px; line-height: 1; flex: none; }
+  .step input { width: 58px; }
+  body[data-phase=idle] .step .del { background: none; width: 36px; }
+  .add { display: flex; gap: 8px; margin-top: 6px; }
+  .add button, #addblock { flex: 1; min-height: 46px; }
+  #addblock { width: 100%; margin-top: 10px; }
+  .between { padding: 4px 12px; }
   summary { padding: 10px 0; font-weight: 600; cursor: pointer; }
   #round { text-align: center; font-size: 22px; font-weight: 600; }
   #status { text-align: center; min-height: 1.4em; }
@@ -65,6 +84,7 @@
     <div id="phase"></div>
     <div id="time" role="timer"></div>
     <div id="round"></div>
+    <div id="next"></div>
   </div>
   <div class="row">
     <button id="start">Старт</button>
@@ -72,9 +92,19 @@
   </div>
   <div id="status" aria-live="polite"></div>
   <div id="setup">
-    <h2>Интервалы</h2>
-    <div id="presets"></div>
-    <div id="fields"></div>
+    <div id="prepfield"></div>
+    <div class="tabs" role="tablist">
+      <button role="tab" data-tab="simple">Простая</button>
+      <button role="tab" data-tab="custom">Конструктор</button>
+    </div>
+    <div id="simple">
+      <div id="presets"></div>
+      <div id="fields"></div>
+    </div>
+    <div id="custom">
+      <div id="blocks"></div>
+      <button id="addblock">+ Добавить блок</button>
+    </div>
   </div>
   <div id="soundbox">
     <h2>Режим звука</h2>
@@ -93,13 +123,13 @@
 <audio id="track" preload="auto"></audio>
 
 <script>
-const VERSION = 'таймер v6';
+const VERSION = 'таймер v7';
 // min 5 с: иначе не помещается отсчёт 3-2-1
 const FIELDS = [
+  { key: 'prep', name: 'Подготовка, с', min: 5, max: 60, step: 5 },
   { key: 'work', name: 'Работа, с', min: 5, max: 600, step: 5 },
   { key: 'rest', name: 'Отдых, с', min: 0, max: 600, step: 5 },
   { key: 'rounds', name: 'Круги', min: 1, max: 99, step: 1 },
-  { key: 'prep', name: 'Подготовка, с', min: 5, max: 60, step: 5 },
 ];
 const PRESETS = [
   { name: 'Табата', work: 20, rest: 10, rounds: 8 },
@@ -109,14 +139,26 @@ const PRESETS = [
   { name: 'EMOM 10', work: 60, rest: 0, rounds: 10 },
 ];
 const MAX_TOTAL = 3600;
-const LABEL = { prep: 'Готовьтесь', work: 'Работа', rest: 'Отдых' };
+const LABEL = { prep: 'Готовьтесь', work: 'Работа', rest: 'Отдых', pause: 'Перерыв' };
 const SOUND = { beep: '«С музыкой»', track: '«В фоне»' };
 const KEY = 'tabata-test';
 const $ = id => document.getElementById(id);
 
 // Фазы и сигналы: всё в секундах от старта
-let cfg = { work: 20, rest: 10, rounds: 8, prep: 10 }, segs = [], cues = [], TOTAL = 0;
-const lengthOf = c => c.work * c.rounds + c.rest * (c.rounds - 1);
+const W = s => ({ k: 'work', s }), R = s => ({ k: 'rest', s });
+let lastSeg = null;
+let cfg = {
+  mode: 'simple', work: 20, rest: 10, rounds: 8, prep: 10,
+  blocks: [{ rounds: 3, steps: [W(30), R(30), W(20), R(20)], after: 60 }],
+}, segs = [], cues = [], TOTAL = 0;
+const clamp = (v, min, max, was) => {
+  const n = Math.round(Number(v));
+  return Math.min(max, Math.max(min, v !== '' && Number.isFinite(n) ? n : was));
+};
+const cleanBlocks = list => list.slice(0, 20).map(b => ({
+  rounds: clamp(b.rounds, 1, 99, 1), after: clamp(b.after, 5, 600, 60),
+  steps: b.steps.slice(0, 20).map(x => ({ k: x.k === 'rest' ? 'rest' : 'work', s: clamp(x.s, 5, 600, 30) })),
+})).filter(b => b.steps.length);
 function clean(c) {
   const out = {};
   for (const f of FIELDS) {
@@ -124,18 +166,32 @@ function clean(c) {
     out[f.key] = Math.min(f.max, Math.max(f.min, Number.isFinite(n) ? n : cfg[f.key]));
   }
   if (out.rest > 0 && out.rest < 5) out.rest = 5;
+  out.mode = c.mode === 'custom' ? 'custom' : 'simple';
+  out.blocks = cfg.blocks;
   return out;
 }
+// Последний отдых блока заменяет перерыв, а в самом конце тренировки отдых не нужен
+function buildSegs(c) {
+  const blocks = c.mode === 'custom' ? c.blocks
+    : [{ rounds: c.rounds, steps: c.rest ? [W(c.work), R(c.rest)] : [W(c.work)] }];
+  const out = [{ type: 'prep', start: 0, end: c.prep }];
+  const push = (type, sec, info) => { const s = out[out.length - 1].end; out.push({ type, start: s, end: s + sec, ...info }); };
+  blocks.forEach((b, i) => {
+    const info = { block: i + 1, blocks: blocks.length, rounds: b.rounds };
+    for (let n = 1; n <= b.rounds; n++) for (const x of b.steps) push(x.k, x.s, { ...info, round: n });
+    while (out.length > 2 && out[out.length - 1].type === 'rest') out.pop();
+    if (i < blocks.length - 1) push('pause', b.after, { ...info, round: b.rounds });
+  });
+  while (out.length > 2 && out[out.length - 1].type !== 'work') out.pop();
+  return out;
+}
+const lengthOf = c => { const l = buildSegs(c); return l[l.length - 1].end - c.prep; };
 function plan(c) {
   cfg = clean(c);
-  const fit = Math.max(1, Math.floor((MAX_TOTAL + cfg.rest) / (cfg.work + cfg.rest))), trimmed = cfg.rounds > fit;
+  const fit = Math.max(1, Math.floor((MAX_TOTAL + cfg.rest) / (cfg.work + cfg.rest))), trimmed = cfg.mode === 'simple' && cfg.rounds > fit;
   if (trimmed) cfg.rounds = fit;
-  segs = [{ type: 'prep', round: 1, start: 0, end: cfg.prep }];
-  for (let n = 1; n <= cfg.rounds; n++) {
-    const s = segs[segs.length - 1].end;
-    segs.push({ type: 'work', round: n, start: s, end: s + cfg.work });
-    if (n < cfg.rounds && cfg.rest) segs.push({ type: 'rest', round: n, start: s + cfg.work, end: s + cfg.work + cfg.rest });
-  }
+  segs = buildSegs(cfg);
+  lastSeg = null;
   TOTAL = segs[segs.length - 1].end;
   cues = [];
   segs.forEach((g, i) => {
@@ -152,13 +208,15 @@ function plural(n, one, few, many) {
   const a = n % 10, b = n % 100;
   return n + ' ' + (a === 1 && b !== 11 ? one : a >= 2 && a <= 4 && (b < 12 || b > 14) ? few : many);
 }
-const presetName = () => (PRESETS.find(p => FIELDS.every(f => f.key === 'prep' || p[f.key] === cfg[f.key])) || {}).name;
-const planText = () => plural(cfg.rounds, 'круг', 'круга', 'кругов') + ': ' + cfg.work + ' с работа'
+const presetName = () => cfg.mode === 'custom' ? '' : (PRESETS.find(p => FIELDS.every(f => f.key === 'prep' || p[f.key] === cfg[f.key])) || {}).name;
+const planText = () => cfg.mode === 'custom'
+  ? plural(cfg.blocks.length, 'блок', 'блока', 'блоков') + ', ' + plural(segs.filter(g => g.type === 'work').length, 'подход', 'подхода', 'подходов')
+  : plural(cfg.rounds, 'круг', 'круга', 'кругов') + ': ' + cfg.work + ' с работа'
   + (cfg.rest ? ', ' + cfg.rest + ' с отдых' : ', без отдыха');
 
 let pcm = null;
 let running = false, startedAt = 0, saved = 0, sound = 'beep', entries = [];
-let lock = null, ctx = null, nodes = [], hidden = null, lastTick = Date.now(), lastSecond = -1;
+let lock = null, ctx = null, nodes = [], hidden = null, lastTick = Date.now(), lastSecond = -1, haptics = { work: 0, rest: 0 };
 const audio = $('track');
 
 const elapsed = () => Math.min(TOTAL, saved + (running ? (Date.now() - startedAt) / 1000 : 0));
@@ -349,10 +407,16 @@ function syncTrack() {
   stall = 0;
   if (lost) { lost = false; log('Звук снова пошёл'); status(''); }
   const t = elapsed(), drift = pos - t;
-  if (Math.abs(drift) < .35) { prevDrift = null; seekTried = false; return; }
-  // поправляем только подтверждённое расхождение и только в тишине, чтобы не срезать сигналы
-  if (prevDrift === null || Math.abs(drift - prevDrift) > .25) { prevDrift = drift; return; }
-  if (!quiet(t) || (Math.abs(drift) < 3 && !quiet(pos))) return;
+  if (Math.abs(drift) < .08) { prevDrift = null; seekTried = false; return; }
+  // поправляем только расхождение, подтверждённое двумя замерами
+  if (prevDrift === null || Math.abs(drift - prevDrift) > .15) { prevDrift = drift; return; }
+  // небольшое: двигаем цифры под звук. Перемотка звука сама даёт задержку, и сигналы продолжали бы опаздывать
+  if (Math.abs(drift) < 2.5) {
+    startedAt -= drift * 1000; prevDrift = null; seekTried = false;
+    if (Math.abs(drift) >= .3) log('Цифры сдвинуты под звук на ' + Math.abs(drift).toFixed(1) + ' с');
+    return;
+  }
+  if (!quiet(t)) return;
   prevDrift = null;
   if (!seekTried && t > offset) {
     seekTried = true; audio.currentTime = t - offset; lastPos = trackPos();
@@ -387,6 +451,7 @@ $('start').onclick = () => {
   } else {
     autoSeg = null; autoLogged = '';
     if (saved >= TOTAL) { saved = 0; entries = []; }
+    if (!saved) { haptics = { work: 0, rest: 0 }; lastSeg = null; }
     startedAt = Date.now(); lastTick = Date.now(); running = true;
     const act = document.activeElement; if (act && act.blur) act.blur();
     log((saved ? 'Продолжение' : 'Старт') + ', режим ' + SOUND[sound]);
@@ -410,31 +475,92 @@ for (const p of PRESETS) {
   b.onclick = () => setCfg({ ...cfg, ...p });
   $('presets').append(b);
 }
-for (const f of FIELDS) {
-  const row = document.createElement('div'); row.className = 'field';
-  const label = document.createElement('label'), input = document.createElement('input');
-  label.textContent = f.name; label.htmlFor = input.id = 'f-' + f.key;
-  input.type = 'number'; input.inputMode = 'numeric';
+function el(tag, props, ...kids) {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...kids); return e;
+}
+// Поле «минус, число, плюс». set возвращает значение, которое в итоге принято
+function stepper(name, step, get, set) {
+  const input = el('input', { type: 'number', inputMode: 'numeric', value: get() });
+  const apply = v => { set(v); input.value = get(); };
   input.onfocus = () => input.select();
   input.onkeydown = e => { if (e.key === 'Enter') input.blur(); };
-  input.onchange = () => setCfg({ ...cfg, [f.key]: input.value === '' ? cfg[f.key] : input.value });
+  input.onchange = () => apply(input.value === '' ? get() : input.value);
   const mk = (sign, text, word) => {
-    const b = document.createElement('button');
-    b.textContent = text; b.setAttribute('aria-label', word + ': ' + f.name);
-    b.onclick = () => {
-      const v = cfg[f.key], k = f.step;
-      setCfg({ ...cfg, [f.key]: sign > 0 ? (Math.floor(v / k) + 1) * k : (Math.ceil(v / k) - 1) * k });
-    };
+    const b = el('button', { textContent: text, onclick: () => apply(sign > 0 ? (Math.floor(get() / step) + 1) * step : (Math.ceil(get() / step) - 1) * step) });
+    b.setAttribute('aria-label', word + ': ' + name);
     return b;
   };
-  row.append(label, mk(-1, '−', 'Меньше'), input, mk(1, '+', 'Больше'));
-  $('fields').append(row);
+  return { input, parts: [mk(-1, '−', 'Меньше'), input, mk(1, '+', 'Больше')] };
 }
+function field(name, step, get, set, id) {
+  const f = stepper(name, step, get, set);
+  f.input.id = id;
+  return el('div', { className: 'field' }, el('label', { textContent: name, htmlFor: id }), ...f.parts);
+}
+for (const f of FIELDS) {
+  $(f.key === 'prep' ? 'prepfield' : 'fields').append(
+    field(f.name, f.step, () => cfg[f.key], v => setCfg({ ...cfg, [f.key]: v }), 'f-' + f.key));
+}
+document.querySelectorAll('[data-tab]').forEach(b => b.onclick = () => setCfg({ ...cfg, mode: b.dataset.tab }));
+
+// ---------- конструктор ----------
+const copyBlocks = () => JSON.parse(JSON.stringify(cfg.blocks));
+// Меняем и проверяем лимит; если не влезло, возвращаем как было
+function edit(change, redraw) {
+  const before = JSON.stringify(cfg.blocks);
+  change();
+  const over = lengthOf(cfg) > MAX_TOTAL;
+  if (over) cfg.blocks = JSON.parse(before);
+  setCfg(cfg);
+  if (over) status('Не больше 60 минут на тренировку');
+  if (over || redraw) drawBlocks();
+}
+function drawBlocks() {
+  const list = cfg.blocks, box = $('blocks'), kind = { work: 'Работа', rest: 'Отдых' };
+  box.replaceChildren();
+  list.forEach((b, i) => {
+    const title = 'Блок ' + (i + 1);
+    const head = el('div', { className: 'head' }, el('b', { textContent: title }),
+      el('button', { textContent: 'Копия', disabled: list.length >= 20, onclick: () => edit(() => list.splice(i + 1, 0, copyBlocks()[i]), true) }));
+    if (list.length > 1) head.append(el('button', { textContent: 'Удалить', onclick: () => edit(() => list.splice(i, 1), true) }));
+    const card = el('div', { className: 'block' }, head,
+      field('Круги', 1, () => b.rounds, v => edit(() => { b.rounds = clamp(v, 1, 99, b.rounds); }), 'b-' + i));
+    b.steps.forEach((x, n) => {
+      const type = el('button', { className: 'kind', textContent: kind[x.k] });
+      type.dataset.kind = x.k;
+      type.setAttribute('aria-label', kind[x.k] + ', нажмите, чтобы сменить');
+      type.onclick = () => edit(() => { x.k = x.k === 'work' ? 'rest' : 'work'; }, true);
+      const label = title + ', интервал ' + (n + 1);
+      const st = stepper(label, 5, () => x.s, v => edit(() => { x.s = clamp(v, 5, 600, x.s); }));
+      st.input.setAttribute('aria-label', label + ', секунды');
+      const row = el('div', { className: 'step' }, type, ...st.parts);
+      if (b.steps.length > 1) {
+        const del = el('button', { className: 'del', textContent: '×', onclick: () => edit(() => b.steps.splice(n, 1), true) });
+        del.setAttribute('aria-label', 'Удалить: ' + label);
+        row.append(del);
+      }
+      card.append(row);
+    });
+    if (b.steps.length < 20) card.append(el('div', { className: 'add' },
+      el('button', { textContent: '+ Работа', onclick: () => edit(() => b.steps.push(W(30)), true) }),
+      el('button', { textContent: '+ Отдых', onclick: () => edit(() => b.steps.push(R(30)), true) })));
+    box.append(card);
+    if (i < list.length - 1) {
+      const f = field('Перерыв, с', 5, () => b.after, v => edit(() => { b.after = clamp(v, 5, 600, b.after); }), 'p-' + i);
+      f.classList.add('between'); box.append(f);
+    }
+  });
+  $('addblock').hidden = list.length >= 20;
+}
+$('addblock').onclick = () => edit(() => cfg.blocks.push({ rounds: 3, steps: [W(30), R(30)], after: 60 }), true);
+
 document.querySelectorAll('[data-sound]').forEach(b => b.onclick = () => { sound = b.dataset.sound; save(); render(); });
 
-function haptic(kind) {
+function haptic(kind, type) {
+  haptics[type === 'work' ? 'work' : 'rest']++;
   const h = window.Telegram && window.Telegram.WebApp && window.Telegram.WebApp.HapticFeedback;
-  try { if (h) kind === 'phase' ? h.notificationOccurred('success') : h.impactOccurred('medium'); } catch (e) {}
+  try { if (h) kind === 'phase' ? h.notificationOccurred('success') : h.impactOccurred('heavy'); } catch (e) {}
 }
 function render() {
   const t = elapsed(), g = segs.find(s => t < s.end), idle = !running && t === 0;
@@ -445,27 +571,36 @@ function render() {
     document.querySelectorAll('[data-sound]').forEach(b => b.setAttribute('aria-pressed', b.dataset.sound === sound));
     document.querySelectorAll('[data-preset]').forEach(b => b.setAttribute('aria-pressed', b.dataset.preset === presetName()));
     for (const f of FIELDS) $('f-' + f.key).value = cfg[f.key];
+    document.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === cfg.mode));
+    $('simple').hidden = cfg.mode !== 'simple'; $('custom').hidden = cfg.mode !== 'custom';
   }
   document.body.dataset.phase = idle || !g ? 'idle' : g.type;
+  $('next').textContent = '';
   const show = (phase, time, round) => {
     $('phase').textContent = phase; $('time').textContent = time; $('round').textContent = round;
     $('time').classList.toggle('long', String(time).length > 2);
   };
-  if (idle) return show(presetName() || 'Своя тренировка', clock(lengthOf(cfg)), planText());
+  if (idle) return show(presetName() || (cfg.mode === 'custom' ? 'Своя тренировка' : 'Свои интервалы'), clock(lengthOf(cfg)), planText());
   if (!g) return show('Готово', clock(lengthOf(cfg)), planText());
   const left = Math.ceil(g.end - t);
-  show(LABEL[g.type], left > 99 ? clock(left) : left, 'Круг ' + g.round + ' из ' + cfg.rounds);
-  const id = g.start * 100 + left;
-  if (running && id !== lastSecond) {
-    if (left === g.end - g.start && g.start) haptic('phase'); else if (left <= 3) haptic('tick');
-    lastSecond = id;
+  const place = (g.blocks > 1 ? 'Блок ' + g.block + ' из ' + g.blocks + ', круг ' : 'Круг ') + g.round + ' из ' + g.rounds;
+  show(LABEL[g.type], left > 99 ? clock(left) : left, g.type === 'prep' ? planText() : place);
+  const next = segs[segs.indexOf(g) + 1];
+  $('next').textContent = next ? 'Дальше: ' + LABEL[next.type].toLowerCase() + ', ' + (next.end - next.start) + ' с' : 'Последний подход';
+  if (!running) return;
+  if (g !== lastSeg) {
+    if (lastSeg) haptic('phase', g.type);
+    lastSeg = g; lastSecond = left;
+  } else if (left < lastSecond) {
+    lastSecond = left;
+    if (left <= 3) haptic('tick', g.type);
   }
 }
 function tick() {
   const now = Date.now(), gap = now - lastTick; lastTick = now;
   if (!running) return;
   if (gap > 3000) log('Страница замирала на ' + Math.round(gap / 1000) + ' с');
-  if (elapsed() >= TOTAL) { log('Готово: ' + planText()); saved = TOTAL; running = false; letGo(); save(); status(''); }
+  if (elapsed() >= TOTAL) { log('Готово: ' + planText() + '. Вибраций: в работе ' + haptics.work + ', в отдыхе ' + haptics.rest); saved = TOTAL; running = false; letGo(); save(); status(''); }
   else { syncTrack(); watchCtx(); autoRefresh(); }
   render();
 }
@@ -514,7 +649,10 @@ plan(cfg);
 try {
   const s = JSON.parse(localStorage.getItem(KEY));
   if (s) {
-    if (s.cfg) plan(s.cfg);
+    if (s.cfg) {
+      if (s.cfg.blocks) { const b = cleanBlocks(s.cfg.blocks); if (b.length) cfg.blocks = b; }
+      plan(s.cfg);
+    }
     ({ running, startedAt, saved, sound, entries } = s);
     if (!running && saved >= TOTAL) saved = 0;
     drawLog();
@@ -522,6 +660,7 @@ try {
   }
 } catch (e) {}
 $('env').textContent = envText();
+drawBlocks();
 render();
 </script>
 </body>

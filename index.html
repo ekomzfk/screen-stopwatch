@@ -55,6 +55,8 @@
   #savebox { margin-top: 16px; }
   #savebox .row { gap: 8px; }
   #savebox .row button { flex: none; min-height: 46px; padding: 0 16px; font-size: 16px; }
+  #sharebtn, #incoming { width: 100%; min-height: 48px; margin-top: 10px; padding: 8px 14px; overflow-wrap: anywhere; }
+  body #incoming#incoming { background: #fff; color: #101412; margin: 0 0 16px; font-weight: 600; }
   #savemsg { min-height: 1.4em; margin-top: 6px; font-size: 15px; }
   #next { text-align: center; min-height: 1.4em; font-size: 18px; opacity: .85; }
   .tabs { display: flex; gap: 8px; margin: 10px 0 12px; }
@@ -110,6 +112,7 @@
   </div>
   <div id="status" aria-live="polite"></div>
   <div id="setup">
+    <button id="incoming" hidden></button>
     <div id="savedbox" hidden>
       <h2>Мои тренировки</h2>
       <div id="saved"></div>
@@ -132,6 +135,7 @@
         <input id="wname" class="text" maxlength="40" placeholder="Название тренировки" aria-label="Название тренировки" autocomplete="off" enterkeyhint="done">
         <button id="savebtn">Сохранить</button>
       </div>
+      <button id="sharebtn">Отправить в чат</button>
       <div id="savemsg" aria-live="polite"></div>
     </div>
   </div>
@@ -152,7 +156,7 @@
 <audio id="track" preload="auto"></audio>
 
 <script>
-const VERSION = 'таймер v8';
+const VERSION = 'таймер v9';
 // min 5 с: иначе не помещается отсчёт 3-2-1
 const FIELDS = [
   { key: 'prep', name: 'Подготовка, с', min: 5, max: 60, step: 5 },
@@ -176,7 +180,7 @@ const $ = id => document.getElementById(id);
 // Фазы и сигналы: всё в секундах от старта
 const W = s => ({ k: 'work', s }), R = s => ({ k: 'rest', s });
 let lastSeg = null;
-const label = v => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, 40);
+const label = v => String(v == null ? '' : v).replace(/[\s\x00-\x1f]+/g, ' ').trim().slice(0, 40);
 let cfg = {
   name: '', mode: 'simple', work: 20, rest: 10, rounds: 8, prep: 10,
   blocks: [{ rounds: 3, steps: [W(30), R(30), W(20), R(20)], after: 60 }],
@@ -632,6 +636,8 @@ function twoTap(b, ask, run) {
   b.dataset.ask = '1'; b.replaceChildren(ask);
   setTimeout(() => { if (b.isConnected && b.dataset.ask) { delete b.dataset.ask; b.replaceChildren(...old); } }, 3000);
 }
+function openWorkout(c) { cfg.blocks = c.blocks; setCfg(c); drawBlocks(); }
+const isDirty = () => { const now = pack(cfg); return cfg.mode === 'custom' && now !== firstPack && !list().some(x => x.text === now); };
 let savedView = '';
 function drawSaved() {
   const all = list(), now = pack(cfg), view = JSON.stringify([workouts, now]);
@@ -643,10 +649,9 @@ function drawSaved() {
     const open = el('button', { className: 'open' }, w.c.name,
       el('small', { textContent: clock(lengthOf(w.c)) + (w.c.mode === 'custom' ? ', ' + plural(w.c.blocks.length, 'блок', 'блока', 'блоков') : ', ' + w.c.work + '/' + w.c.rest + ' × ' + w.c.rounds) }));
     open.setAttribute('aria-pressed', w.text === now);
-    const go = () => { cfg.blocks = w.c.blocks; setCfg(w.c); drawBlocks(); say(''); };
+    const go = () => { openWorkout(w.c); say(''); };
     // несохранённую сборку не выбрасываем молча
-    const dirty = cfg.mode === 'custom' && now !== firstPack && !all.some(x => x.text === now);
-    open.onclick = () => dirty ? twoTap(open, 'Заменить несохранённую тренировку?', go) : go();
+    open.onclick = () => isDirty() ? twoTap(open, 'Заменить несохранённую тренировку?', go) : go();
     const del = el('button', { textContent: '×' });
     del.setAttribute('aria-label', 'Удалить тренировку: ' + w.c.name);
     del.onclick = () => twoTap(del, 'Удалить?', () => removeWorkout(w));
@@ -697,6 +702,81 @@ function syncWorkouts() {
       keepLocal();
     } catch (e) { log('Облако Telegram недоступно: ' + e.message); }
   });
+}
+// ---------- отправка в чат ----------
+// Вся тренировка лежит в самой ссылке. Telegram пускает до 512 знаков A-Z a-z 0-9 _ -,
+// поэтому русская буква занимает один байт, а не два
+const APP_LINK = 'https://t.me/unisport_timer_bot/timer', LINK_MAX = 512;
+function toLink(c) {
+  const text = c.mode === 'custom'
+    ? ['c', c.name, c.prep, ...c.blocks.map(b => [b.name, b.rounds, b.after, ...b.steps.map(x => (x.k === 'work' ? 'w' : 'r') + x.s + ':' + (x.k === 'work' ? x.name || '' : ''))].join('\x02'))].join('\x01')
+    : ['s', c.name, c.prep, c.work, c.rest, c.rounds].join('\x01');
+  let bytes = '';
+  for (const ch of text) {
+    const n = ch.codePointAt(0);
+    if (n < 128) bytes += ch;
+    else if (n >= 0x400 && n < 0x460) bytes += String.fromCharCode(n - 0x400 + 0xA0);
+    else bytes += '\x80' + String.fromCharCode(n >> 16, (n >> 8) & 255, n & 255);
+  }
+  return btoa(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function fromLink(param) {
+  const bytes = atob(param.replace(/-/g, '+').replace(/_/g, '/'));
+  let text = '';
+  for (let i = 0; i < bytes.length; i++) {
+    const n = bytes.charCodeAt(i);
+    if (n === 0x80) { text += String.fromCodePoint(bytes.charCodeAt(i + 1) << 16 | bytes.charCodeAt(i + 2) << 8 | bytes.charCodeAt(i + 3)); i += 3; }
+    else text += n >= 0xA0 ? String.fromCharCode(n - 0xA0 + 0x400) : bytes[i];
+  }
+  const [mode, name, prep, ...rest] = text.split('\x01');
+  if (mode === 's' && rest.length === 3) {
+    const c = clean({ ...cfg, name, prep, mode: 'simple', work: rest[0], rest: rest[1], rounds: rest[2] });
+    if (lengthOf(c) <= MAX_TOTAL) return c;
+  }
+  if (mode === 'c') {
+    const blocks = cleanBlocks(rest.map(t => {
+      const [title, rounds, after, ...steps] = t.split('\x02');
+      return { name: title, rounds, after, steps: steps.map(x => ({ k: x[0] === 'r' ? 'rest' : 'work', s: x.slice(1, x.indexOf(':')), name: x.slice(x.indexOf(':') + 1) })) };
+    }));
+    const c = { ...clean({ ...cfg, name, prep, mode: 'custom' }), blocks };
+    if (blocks.length && lengthOf(c) <= MAX_TOTAL) return c;
+  }
+  throw new Error('не тренировка');
+}
+$('sharebtn').onclick = async () => {
+  const code = toLink(cfg);
+  if (code.length > LINK_MAX) return say('Не помещается в ссылку. Сократите названия или число интервалов');
+  const url = APP_LINK + '?startapp=' + code;
+  const text = (cfg.name || presetName() || 'Тренировка') + ', ' + clock(lengthOf(cfg)) + '. ' + planText();
+  const tg = window.Telegram && window.Telegram.WebApp;
+  if (cloud() && tg.openTelegramLink) {
+    tg.openTelegramLink('https://t.me/share/url?url=' + encodeURIComponent(url) + '&text=' + encodeURIComponent(text));
+    return;
+  }
+  try { await navigator.clipboard.writeText(text + '\n' + url); say('Ссылка скопирована'); }
+  catch (e) { say(url); }
+};
+// Страница может перезагрузиться сама, поэтому каждый запуск по ссылке обрабатываем один раз
+function openShared() {
+  const init = window.Telegram.WebApp.initDataUnsafe || {}, param = init.start_param;
+  if (!param) return;
+  const mark = init.auth_date + '|' + param;
+  try {
+    if (localStorage.getItem('tabata-link') === mark) return;
+    localStorage.setItem('tabata-link', mark);
+  } catch (e) {}
+  let c;
+  try { c = fromLink(param); } catch (e) { return say('Ссылка на тренировку повреждена'); }
+  const open = () => {
+    // своя тренировка с таким же названием не должна перезаписаться
+    const base = c.name, packed = pack(c), twin = base && same(base);
+    if (twin && twin.text !== packed) for (let n = 2; same(c.name); n++) c.name = label(base.slice(0, 36) + ' ' + n);
+    openWorkout(c); $('incoming').hidden = true;
+    say('Тренировка по ссылке. Чтобы оставить себе, нажмите «Сохранить»');
+  };
+  if (!running && (saved === 0 || saved >= TOTAL) && !isDirty()) return open();
+  $('incoming').textContent = 'Открыть присланную: ' + (c.name || 'тренировка') + ', ' + clock(lengthOf(c));
+  $('incoming').hidden = false; $('incoming').onclick = open;
 }
 $('savebtn').onclick = saveWorkout;
 $('wname').oninput = () => { say(''); drawSaved(); };
@@ -786,6 +866,7 @@ function initTelegram() {
   const tg = window.Telegram && window.Telegram.WebApp;
   try { tg.ready(); tg.expand(); if (tg.isVersionAtLeast('7.7')) tg.disableVerticalSwipes(); } catch (e) {}
   $('env').textContent = envText();
+  openShared();
   syncWorkouts();
 }
 $('copy').onclick = async () => {

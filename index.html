@@ -72,7 +72,7 @@
 <audio id="track" preload="auto"></audio>
 
 <script>
-const VERSION = 'таймер v4';
+const VERSION = 'таймер v5';
 const PREP = 10, WORK = 20, REST = 10, ROUNDS = 8;
 const LABEL = { prep: 'Готовьтесь', work: 'Работа', rest: 'Отдых' };
 const SOUND = { beep: '«С музыкой»', track: '«В фоне»' };
@@ -120,14 +120,53 @@ function newCtx() {
   clearNodes();
   if (ctx) { ctx.onstatechange = null; ctx.close().catch(() => {}); }
   setSession('auto'); setSession('ambient');
-  const c = ctx = new (window.AudioContext || window.webkitAudioContext)();
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  adoptCtx(ctx);
+}
+function adoptCtx(c) {
   c.onstatechange = () => {
     if (!running || c !== ctx) return;
     log('Состояние звука: ' + c.state);
     if (c.state === 'running') { schedule(); status(''); }
-    else status('Звук прерван. Коснитесь экрана, чтобы вернуть');
+    else status('Звук прерван, пробую вернуть. Можно коснуться экрана');
   };
   ctxStall = 0; ctxLast = 0; ctxCheck = Date.now();
+}
+// Перезапуск без касания: сначала поднимаем новый звук и только потом отключаем старый.
+// Если iPhone не разрешит, старый продолжит работать.
+let refreshing = false, lastAuto = 0, autoSeg = null, autoLogged = '';
+async function refreshCtx() {
+  if (refreshing) return;
+  refreshing = true; lastAuto = Date.now();
+  const old = ctx, wait = ms => new Promise(ok => setTimeout(ok, ms));
+  let c, ok = false;
+  try {
+    setSession('auto'); setSession('ambient');
+    c = new (window.AudioContext || window.webkitAudioContext)();
+    await Promise.race([c.resume(), wait(1000)]);
+    const t = c.currentTime;
+    await wait(200);
+    ok = c.state === 'running' && c.currentTime > t;
+  } catch (e) {}
+  refreshing = false;
+  const wanted = running && sound === 'beep' && !document.hidden && ctx === old;
+  if (!ok || !wanted) {
+    if (c) c.close().catch(() => {});
+    if (!ok && wanted && autoLogged !== 'no') { autoLogged = 'no'; log('Автоперезапуск звука не разрешён'); }
+    return;
+  }
+  clearNodes();
+  if (old) { old.onstatechange = null; old.close().catch(() => {}); }
+  ctx = c; adoptCtx(c); schedule(); status('');
+  if (autoLogged !== 'yes') { autoLogged = 'yes'; log('Автоперезапуск звука работает'); }
+}
+function autoRefresh() {
+  if (sound !== 'beep' || document.hidden || !ctx) return;
+  // явно прерван: пробуем каждые 3 секунды
+  if (ctx.state !== 'running') { if (Date.now() - lastAuto > 3000) refreshCtx(); return; }
+  // выглядит рабочим, но может молчать: обновляем раз в фазу, за 6–4,5 с до её конца
+  const t = elapsed(), g = segs.find(x => t < x.end);
+  if (g && g !== autoSeg && g.end - t < 6 && g.end - t > 4.5) { autoSeg = g; refreshCtx(); }
 }
 // iPhone иногда пишет running, хотя часы звука стоят: тогда создаём звук заново
 function watchCtx() {
@@ -275,6 +314,7 @@ $('start').onclick = () => {
   if (running) {
     saved = elapsed(); running = false; soundOff(); letGo(); log('Пауза');
   } else {
+    autoSeg = null; autoLogged = '';
     if (saved >= TOTAL) { saved = 0; entries = []; }
     startedAt = Date.now(); lastTick = Date.now(); running = true;
     log((saved ? 'Продолжение' : 'Старт') + ', режим ' + SOUND[sound]);
@@ -314,7 +354,7 @@ function tick() {
   if (!running) return;
   if (gap > 3000) log('Страница замирала на ' + Math.round(gap / 1000) + ' с');
   if (elapsed() >= TOTAL) { log('Готово, все 8 кругов'); saved = TOTAL; running = false; letGo(); save(); status(''); }
-  else { syncTrack(); watchCtx(); }
+  else { syncTrack(); watchCtx(); autoRefresh(); }
   render();
 }
 setInterval(tick, 100);

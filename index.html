@@ -72,7 +72,7 @@
 <audio id="track" preload="auto"></audio>
 
 <script>
-const VERSION = 'таймер v2';
+const VERSION = 'таймер v3';
 const PREP = 10, WORK = 20, REST = 10, ROUNDS = 8;
 const LABEL = { prep: 'Готовьтесь', work: 'Работа', rest: 'Отдых' };
 const SOUND = { beep: 'А, сигналы', track: 'Б, дорожка' };
@@ -89,14 +89,14 @@ for (let r = 1; r <= ROUNDS; r++) {
 const TOTAL = segs[segs.length - 1].end;
 const cues = [];
 segs.forEach((g, i) => {
-  for (const k of [3, 2, 1]) cues.push({ t: g.end - k, f: 660, d: .12 });
+  for (const k of [3, 2, 1]) cues.push({ t: g.end - k, f: 660, d: .18 });
   const next = segs[i + 1];
   if (next) cues.push({ t: g.end, f: next.type === 'work' ? 1100 : 440, d: .6 });
   else [0, .35, .7].forEach(o => cues.push({ t: g.end + o, f: 1100, d: .25 }));
 });
 
 let running = false, startedAt = 0, saved = 0, sound = 'beep', entries = [];
-let lock = null, ctx = null, nodes = [], hidden = null, lastTick = Date.now(), lastSync = 0, lastSecond = -1;
+let lock = null, ctx = null, nodes = [], hidden = null, lastTick = Date.now(), lastSecond = -1;
 const audio = $('track');
 
 const elapsed = () => Math.min(TOTAL, saved + (running ? (Date.now() - startedAt) / 1000 : 0));
@@ -129,24 +129,36 @@ function schedule() {
     nodes.push(o);
   }
 }
-function buildTrack() {
-  if (audio.src) return;
-  const rate = 8000, n = Math.ceil((TOTAL + 1.5) * rate), v = new DataView(new ArrayBuffer(44 + n * 2));
-  const str = (p, s) => [...s].forEach((c, i) => v.setUint8(p + i, c.charCodeAt(0)));
-  str(0, 'RIFF'); v.setUint32(4, 36 + n * 2, true); str(8, 'WAVEfmt ');
-  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
-  v.setUint32(24, rate, true); v.setUint32(28, rate * 2, true);
-  v.setUint16(32, 2, true); v.setUint16(34, 16, true);
-  str(36, 'data'); v.setUint32(40, n * 2, true);
+// Дорожка всегда собирается с текущей секунды: перемотка на iPhone после чужого звука ненадёжна
+const RATE = 8000;
+let pcm = null, url = '', offset = 0, loading = false;
+let lost = false, stall = 0, lastCheck = 0, lastPos = 0, prevDrift = null, seekTried = false, played = 0;
+const trackPos = () => offset + audio.currentTime;
+function buildPcm() {
+  pcm = new Int16Array(Math.ceil((TOTAL + 1.5) * RATE));
+  // неслышимый шум, чтобы динамик и наушники не засыпали и не съедали первый сигнал
+  for (let i = 0; i < pcm.length; i++) pcm[i] = Math.random() * 16 - 8;
   for (const c of cues) {
-    const from = Math.round(c.t * rate), len = Math.round(c.d * rate);
+    const from = Math.round(c.t * RATE), len = Math.round(c.d * RATE);
     for (let i = 0; i < len; i++) {
-      const env = Math.min(1, i / 40, (len - i) / 160);
-      const s = Math.sin(2 * Math.PI * c.f * i / rate);
-      v.setInt16(44 + (from + i) * 2, Math.max(-1, Math.min(1, s * 2)) * env * 16000, true);
+      const env = Math.min(1, i / 40, (len - i) / 160), s = Math.sin(2 * Math.PI * c.f * i / RATE);
+      pcm[from + i] = Math.max(-1, Math.min(1, s * 2)) * env * 16000;
     }
   }
-  audio.src = URL.createObjectURL(new Blob([v.buffer], { type: 'audio/wav' }));
+}
+function loadTrack(from) {
+  if (!pcm) buildPcm();
+  const part = pcm.subarray(Math.floor(from * RATE)), v = new DataView(new ArrayBuffer(44));
+  const str = (p, t) => [...t].forEach((c, i) => v.setUint8(p + i, c.charCodeAt(0)));
+  str(0, 'RIFF'); v.setUint32(4, 36 + part.byteLength, true); str(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, RATE, true); v.setUint32(28, RATE * 2, true);
+  v.setUint16(32, 2, true); v.setUint16(34, 16, true); str(36, 'data'); v.setUint32(40, part.byteLength, true);
+  const old = url;
+  url = URL.createObjectURL(new Blob([v.buffer, part], { type: 'audio/wav' }));
+  offset = from; audio.src = url;
+  if (old) URL.revokeObjectURL(old);
+  lost = false; stall = 0; prevDrift = null; seekTried = false; lastPos = from; lastCheck = Date.now();
 }
 async function soundOn() {
   try {
@@ -168,10 +180,9 @@ async function soundOn() {
       if (running) schedule();
     } else {
       setSession('playback');
-      buildTrack();
       if (navigator.mediaSession && window.MediaMetadata) navigator.mediaSession.metadata = new MediaMetadata({ title: 'Табата 20/10' });
-      audio.currentTime = elapsed();
-      await audio.play();
+      loading = true;
+      try { loadTrack(elapsed()); await audio.play(); } finally { loading = false; }
     }
     if (running) status('');
     return true;
@@ -181,22 +192,40 @@ async function soundOn() {
   }
 }
 function soundOff() { clearNodes(); audio.pause(); }
-const soundAlive = () => sound === 'beep' ? !!ctx && ctx.state === 'running' : !audio.paused;
-const soundClock = () => sound === 'beep' ? (ctx ? ctx.currentTime : 0) : audio.currentTime;
+const soundAlive = () => sound === 'beep' ? !!ctx && ctx.state === 'running' : !audio.paused && !lost;
+const soundClock = () => sound === 'beep' ? (ctx ? ctx.currentTime : 0) : played;
 audio.addEventListener('pause', () => {
-  if (running && !audio.ended) { log('Дорожку остановили снаружи'); status('Звук прерван. Коснитесь экрана, чтобы вернуть'); }
+  if (running && !audio.ended && !loading) { lost = true; log('Дорожку остановили снаружи'); status('Звук прерван. Коснитесь экрана, чтобы вернуть'); }
 });
-// После прерывания дорожка продолжается с места остановки, а отсчёт ушёл вперёд
+const quiet = t => cues.every(c => t < c.t - 1.2 || t > c.t + c.d + .2);
 function syncTrack() {
-  const now = Date.now();
-  if (!running || sound !== 'track' || audio.paused || audio.seeking || now - lastSync < 1500) return;
-  lastSync = now;
-  const drift = audio.currentTime - elapsed();
-  if (Math.abs(drift) < .3) return;
-  audio.currentTime = elapsed();
-  if (Math.abs(drift) >= 1) log('Звук расходился на ' + Math.abs(drift).toFixed(1) + ' с, выровнен');
+  const now = Date.now(), dt = (now - lastCheck) / 1000;
+  if (!running || sound !== 'track' || loading || audio.paused || audio.seeking || dt < .7) return;
+  const pos = trackPos(), step = pos - lastPos;
+  lastCheck = now; lastPos = pos;
+  if (step < dt * .3) {
+    if (++stall === 3 && !lost) {
+      lost = true; log('Звук не идёт: его занял другой звук');
+      status('Звук занят. Остановите другой звук и коснитесь экрана');
+    }
+    return;
+  }
+  played += Math.min(step, dt);
+  stall = 0;
+  if (lost) { lost = false; log('Звук снова пошёл'); status(''); }
+  const t = elapsed(), drift = pos - t;
+  if (Math.abs(drift) < .35) { prevDrift = null; seekTried = false; return; }
+  // поправляем только подтверждённое расхождение и только в тишине, чтобы не срезать сигналы
+  if (prevDrift === null || Math.abs(drift - prevDrift) > .25) { prevDrift = drift; return; }
+  if (!quiet(t) || (Math.abs(drift) < 3 && !quiet(pos))) return;
+  prevDrift = null;
+  if (!seekTried && t > offset) {
+    seekTried = true; audio.currentTime = t - offset; lastPos = trackPos();
+    log('Звук расходился на ' + Math.abs(drift).toFixed(1) + ' с, поправлен');
+  } else {
+    log('Перемотка не помогла, дорожка собрана заново'); soundOn();
+  }
 }
-audio.addEventListener('playing', () => { if (running) status(''); syncTrack(); });
 document.addEventListener('click', e => {
   if (!running || e.target.closest('button')) return;
   hold();
@@ -266,16 +295,18 @@ setInterval(tick, 100);
 document.addEventListener('visibilitychange', () => {
   if (!running) return;
   if (document.hidden) {
+    syncTrack();
     hidden = { at: Date.now(), clock: soundClock() };
     log('Свернули или заблокировали');
   } else {
+    syncTrack();
     if (hidden) {
-      const away = Math.round((Date.now() - hidden.at) / 1000), played = Math.max(0, Math.round(soundClock() - hidden.clock));
-      log('Вернулись через ' + away + ' с, звук шёл ' + Math.min(played, away) + ' с');
+      const away = Math.round((Date.now() - hidden.at) / 1000), heard = Math.max(0, Math.round(soundClock() - hidden.clock));
+      log('Вернулись через ' + away + ' с, звук шёл ' + Math.min(heard, away) + ' с');
       hidden = null;
     }
     tick();
-    if (running) { hold(); soundOn(); }
+    if (running) { hold(); if (sound === 'beep' || !soundAlive()) soundOn(); }
   }
 });
 

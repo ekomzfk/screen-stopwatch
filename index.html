@@ -56,10 +56,10 @@
   </div>
   <div id="status" aria-live="polite"></div>
   <div>
-    <h2>Звук</h2>
+    <h2>Режим звука</h2>
     <div class="modes">
-      <button data-sound="beep">А. Отдельные сигналы<small>Не должны мешать музыке и видео</small></button>
-      <button data-sound="track">Б. Сплошная дорожка<small>Больше шансов на звук в фоне</small></button>
+      <button data-sound="beep">С музыкой<small>Сигналы поверх музыки. Держите таймер на экране</small></button>
+      <button data-sound="track">В фоне<small>Можно свернуть или заблокировать телефон. Без музыки</small></button>
     </div>
   </div>
   <div>
@@ -72,10 +72,10 @@
 <audio id="track" preload="auto"></audio>
 
 <script>
-const VERSION = 'таймер v3';
+const VERSION = 'таймер v4';
 const PREP = 10, WORK = 20, REST = 10, ROUNDS = 8;
 const LABEL = { prep: 'Готовьтесь', work: 'Работа', rest: 'Отдых' };
-const SOUND = { beep: 'А, сигналы', track: 'Б, дорожка' };
+const SOUND = { beep: '«С музыкой»', track: '«В фоне»' };
 const KEY = 'tabata-test';
 const $ = id => document.getElementById(id);
 
@@ -115,9 +115,40 @@ function log(text) { entries.push(mmss(elapsed()) + '  ' + text); drawLog(); sav
 // ---------- звук ----------
 function setSession(type) { try { if (navigator.audioSession) navigator.audioSession.type = type; } catch (e) {} }
 function clearNodes() { nodes.forEach(o => { try { o.stop(); } catch (e) {} }); nodes = []; }
+let ctxBase = 0, ctxCheck = 0, ctxLast = 0, ctxStall = 0, ctxRetried = false;
+function newCtx() {
+  clearNodes();
+  if (ctx) { ctx.onstatechange = null; ctx.close().catch(() => {}); }
+  setSession('auto'); setSession('ambient');
+  const c = ctx = new (window.AudioContext || window.webkitAudioContext)();
+  c.onstatechange = () => {
+    if (!running || c !== ctx) return;
+    log('Состояние звука: ' + c.state);
+    if (c.state === 'running') { schedule(); status(''); }
+    else status('Звук прерван. Коснитесь экрана, чтобы вернуть');
+  };
+  ctxStall = 0; ctxLast = 0; ctxCheck = Date.now();
+}
+// iPhone иногда пишет running, хотя часы звука стоят: тогда создаём звук заново
+function watchCtx() {
+  const now = Date.now(), dt = (now - ctxCheck) / 1000;
+  if (!ctx || sound !== 'beep' || document.hidden || ctx.state !== 'running' || dt < 1) return;
+  const step = ctx.currentTime - ctxLast;
+  ctxCheck = now; ctxLast = ctx.currentTime;
+  if (step < Math.min(dt, 1) * .3) {
+    if (++ctxStall < 2) return;
+    ctxStall = 0;
+    if (!ctxRetried) { ctxRetried = true; log('Звук завис, запускаю заново'); soundOn(true); }
+    else status('Звук прерван. Коснитесь экрана, чтобы вернуть');
+    return;
+  }
+  ctxStall = 0; ctxRetried = false;
+  if (Math.abs(ctx.currentTime - ctxBase - elapsed()) > .3) schedule();
+}
 function schedule() {
   clearNodes();
   const now = elapsed(), base = ctx.currentTime + .03;
+  ctxBase = ctx.currentTime - now;
   for (const c of cues) {
     if (c.t < now - .05) continue;
     const at = base + Math.max(0, c.t - now), o = ctx.createOscillator(), g = ctx.createGain();
@@ -160,23 +191,16 @@ function loadTrack(from) {
   if (old) URL.revokeObjectURL(old);
   lost = false; stall = 0; prevDrift = null; seekTried = false; lastPos = from; lastCheck = Date.now();
 }
-async function soundOn() {
+async function soundOn(fresh) {
   try {
     if (sound === 'beep') {
-      setSession('ambient');
-      if (!ctx) {
-        ctx = new (window.AudioContext || window.webkitAudioContext)();
-        ctx.onstatechange = () => {
-          if (!running) return;
-          log('Состояние звука: ' + ctx.state);
-          if (ctx.state === 'running') { schedule(); status(''); }
-          else status('Звук прерван. Коснитесь экрана, чтобы вернуть');
-        };
-      }
+      if (!ctx || fresh || ctx.state === 'closed') newCtx();
+      const mine = ctx;
       if (ctx.state !== 'running') {
         // без касания iOS может не ответить совсем, поэтому ждём не дольше секунды
         await Promise.race([ctx.resume(), new Promise((_, no) => setTimeout(() => no(new Error('нет ответа')), 1000))]);
       }
+      if (mine !== ctx) return false;
       if (running) schedule();
     } else {
       setSession('playback');
@@ -187,6 +211,7 @@ async function soundOn() {
     if (running) status('');
     return true;
   } catch (e) {
+    if (sound === 'beep' && !fresh && running) return soundOn(true);
     if (running) { log('Звук не запустился: ' + (e.name === 'Error' ? e.message : e.name)); status('Коснитесь экрана, чтобы вернуть звук'); }
     return false;
   }
@@ -229,7 +254,9 @@ function syncTrack() {
 document.addEventListener('click', e => {
   if (!running || e.target.closest('button')) return;
   hold();
-  if (!soundAlive()) soundOn();
+  // в режиме «С музыкой» нельзя узнать, слышно ли звук, поэтому касание всегда запускает его заново
+  if (sound === 'beep') { log('Касание: звук запущен заново'); soundOn(true); }
+  else if (!soundAlive()) soundOn();
 });
 
 // ---------- экран ----------
@@ -250,8 +277,8 @@ $('start').onclick = () => {
   } else {
     if (saved >= TOTAL) { saved = 0; entries = []; }
     startedAt = Date.now(); lastTick = Date.now(); running = true;
-    log((saved ? 'Продолжение' : 'Старт') + ', звук ' + SOUND[sound]);
-    soundOn(); hold();
+    log((saved ? 'Продолжение' : 'Старт') + ', режим ' + SOUND[sound]);
+    soundOn(true); hold();
   }
   save(); render();
 };
@@ -287,7 +314,7 @@ function tick() {
   if (!running) return;
   if (gap > 3000) log('Страница замирала на ' + Math.round(gap / 1000) + ' с');
   if (elapsed() >= TOTAL) { log('Готово, все 8 кругов'); saved = TOTAL; running = false; letGo(); save(); status(''); }
-  else syncTrack();
+  else { syncTrack(); watchCtx(); }
   render();
 }
 setInterval(tick, 100);

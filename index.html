@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>Табата 20/10</title>
+<title>Интервальный таймер</title>
 <script async src="https://telegram.org/js/telegram-web-app.js" onload="initTelegram()"></script>
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -23,6 +23,22 @@
     text-align: center; font-size: clamp(150px, 52vw, 270px); font-weight: 800; line-height: .95;
     font-variant-numeric: tabular-nums; letter-spacing: -.04em;
   }
+  #time.long { font-size: clamp(96px, 32vw, 170px); line-height: 1.15; }
+  [hidden] { display: none !important; }
+  #presets { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+  #presets button { padding: 10px 14px; min-height: 44px; border: 2px solid transparent; }
+  #presets button[aria-pressed=true] { border-color: #fff; }
+  .field { display: flex; align-items: center; gap: 8px; padding: 6px 0; }
+  .field label { flex: 1; font-size: 17px; }
+  .field button { width: 48px; height: 48px; font-size: 26px; line-height: 1; }
+  .field input {
+    width: 74px; height: 48px; text-align: center; font: 700 22px/1 inherit; font-family: inherit;
+    color: #fff; background: transparent; border: 0; border-bottom: 2px solid #4a564e; border-radius: 0;
+    font-variant-numeric: tabular-nums; appearance: textfield; -moz-appearance: textfield;
+  }
+  .field input::-webkit-inner-spin-button { display: none; }
+  .field input:focus { outline: none; border-color: #fff; }
+  summary { padding: 10px 0; font-weight: 600; cursor: pointer; }
   #round { text-align: center; font-size: 22px; font-weight: 600; }
   #status { text-align: center; min-height: 1.4em; }
   button { font: inherit; color: #fff; border: 0; border-radius: 14px; cursor: pointer; background: rgba(0,0,0,.32); }
@@ -46,55 +62,101 @@
 <body data-phase="idle">
 <main>
   <div>
-    <div id="phase">Табата</div>
-    <div id="time" role="timer">20</div>
-    <div id="round">8 кругов: 20 с работа, 10 с отдых</div>
+    <div id="phase"></div>
+    <div id="time" role="timer"></div>
+    <div id="round"></div>
   </div>
   <div class="row">
     <button id="start">Старт</button>
     <button id="reset">Сброс</button>
   </div>
   <div id="status" aria-live="polite"></div>
-  <div>
+  <div id="setup">
+    <h2>Интервалы</h2>
+    <div id="presets"></div>
+    <div id="fields"></div>
+  </div>
+  <div id="soundbox">
     <h2>Режим звука</h2>
     <div class="modes">
       <button data-sound="beep">С музыкой<small>Сигналы поверх музыки. Держите таймер на экране</small></button>
       <button data-sound="track">В фоне<small>Можно свернуть или заблокировать телефон. Без музыки</small></button>
     </div>
   </div>
-  <div>
-    <h2>Журнал</h2>
+  <details>
+    <summary>Журнал для проверки</summary>
     <ul id="log"></ul>
     <button id="copy">Скопировать результат</button>
-  </div>
+  </details>
   <div id="env"></div>
 </main>
 <audio id="track" preload="auto"></audio>
 
 <script>
-const VERSION = 'таймер v5';
-const PREP = 10, WORK = 20, REST = 10, ROUNDS = 8;
+const VERSION = 'таймер v6';
+// min 5 с: иначе не помещается отсчёт 3-2-1
+const FIELDS = [
+  { key: 'work', name: 'Работа, с', min: 5, max: 600, step: 5 },
+  { key: 'rest', name: 'Отдых, с', min: 0, max: 600, step: 5 },
+  { key: 'rounds', name: 'Круги', min: 1, max: 99, step: 1 },
+  { key: 'prep', name: 'Подготовка, с', min: 5, max: 60, step: 5 },
+];
+const PRESETS = [
+  { name: 'Табата', work: 20, rest: 10, rounds: 8 },
+  { name: '30/30', work: 30, rest: 30, rounds: 10 },
+  { name: '40/20', work: 40, rest: 20, rounds: 10 },
+  { name: '45/15', work: 45, rest: 15, rounds: 12 },
+  { name: 'EMOM 10', work: 60, rest: 0, rounds: 10 },
+];
+const MAX_TOTAL = 3600;
 const LABEL = { prep: 'Готовьтесь', work: 'Работа', rest: 'Отдых' };
 const SOUND = { beep: '«С музыкой»', track: '«В фоне»' };
 const KEY = 'tabata-test';
 const $ = id => document.getElementById(id);
 
 // Фазы и сигналы: всё в секундах от старта
-const segs = [{ type: 'prep', round: 1, start: 0, end: PREP }];
-for (let r = 1; r <= ROUNDS; r++) {
-  let s = segs[segs.length - 1].end;
-  segs.push({ type: 'work', round: r, start: s, end: s + WORK });
-  if (r < ROUNDS) segs.push({ type: 'rest', round: r, start: s + WORK, end: s + WORK + REST });
+let cfg = { work: 20, rest: 10, rounds: 8, prep: 10 }, segs = [], cues = [], TOTAL = 0;
+const lengthOf = c => c.work * c.rounds + c.rest * (c.rounds - 1);
+function clean(c) {
+  const out = {};
+  for (const f of FIELDS) {
+    const n = Math.round(Number(c[f.key]));
+    out[f.key] = Math.min(f.max, Math.max(f.min, Number.isFinite(n) ? n : cfg[f.key]));
+  }
+  if (out.rest > 0 && out.rest < 5) out.rest = 5;
+  return out;
 }
-const TOTAL = segs[segs.length - 1].end;
-const cues = [];
-segs.forEach((g, i) => {
-  for (const k of [3, 2, 1]) cues.push({ t: g.end - k, f: 660, d: .18 });
-  const next = segs[i + 1];
-  if (next) cues.push({ t: g.end, f: next.type === 'work' ? 1100 : 440, d: .6 });
-  else [0, .35, .7].forEach(o => cues.push({ t: g.end + o, f: 1100, d: .25 }));
-});
+function plan(c) {
+  cfg = clean(c);
+  const fit = Math.max(1, Math.floor((MAX_TOTAL + cfg.rest) / (cfg.work + cfg.rest))), trimmed = cfg.rounds > fit;
+  if (trimmed) cfg.rounds = fit;
+  segs = [{ type: 'prep', round: 1, start: 0, end: cfg.prep }];
+  for (let n = 1; n <= cfg.rounds; n++) {
+    const s = segs[segs.length - 1].end;
+    segs.push({ type: 'work', round: n, start: s, end: s + cfg.work });
+    if (n < cfg.rounds && cfg.rest) segs.push({ type: 'rest', round: n, start: s + cfg.work, end: s + cfg.work + cfg.rest });
+  }
+  TOTAL = segs[segs.length - 1].end;
+  cues = [];
+  segs.forEach((g, i) => {
+    for (const k of [3, 2, 1]) cues.push({ t: g.end - k, f: 660, d: .18 });
+    const next = segs[i + 1];
+    if (next) cues.push({ t: g.end, f: next.type === 'work' ? 1100 : 440, d: .6 });
+    else [0, .35, .7].forEach(o => cues.push({ t: g.end + o, f: 1100, d: .25 }));
+  });
+  pcm = null;
+  return trimmed;
+}
+const clock = s => Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+function plural(n, one, few, many) {
+  const a = n % 10, b = n % 100;
+  return n + ' ' + (a === 1 && b !== 11 ? one : a >= 2 && a <= 4 && (b < 12 || b > 14) ? few : many);
+}
+const presetName = () => (PRESETS.find(p => FIELDS.every(f => f.key === 'prep' || p[f.key] === cfg[f.key])) || {}).name;
+const planText = () => plural(cfg.rounds, 'круг', 'круга', 'кругов') + ': ' + cfg.work + ' с работа'
+  + (cfg.rest ? ', ' + cfg.rest + ' с отдых' : ', без отдыха');
 
+let pcm = null;
 let running = false, startedAt = 0, saved = 0, sound = 'beep', entries = [];
 let lock = null, ctx = null, nodes = [], hidden = null, lastTick = Date.now(), lastSecond = -1;
 const audio = $('track');
@@ -103,7 +165,7 @@ const elapsed = () => Math.min(TOTAL, saved + (running ? (Date.now() - startedAt
 const mmss = s => String(Math.floor(s / 60)).padStart(2, '0') + ':' + String(Math.floor(s % 60)).padStart(2, '0');
 const status = t => { $('status').textContent = t; };
 function save() {
-  try { localStorage.setItem(KEY, JSON.stringify({ running, startedAt, saved, sound, entries })); } catch (e) {}
+  try { localStorage.setItem(KEY, JSON.stringify({ running, startedAt, saved, sound, entries, cfg })); } catch (e) {}
 }
 function drawLog() {
   $('log').replaceChildren(...[...entries].reverse().map(t => {
@@ -166,7 +228,7 @@ function autoRefresh() {
   if (ctx.state !== 'running') { if (Date.now() - lastAuto > 3000) refreshCtx(); return; }
   // выглядит рабочим, но может молчать: обновляем раз в фазу, за 6–4,5 с до её конца
   const t = elapsed(), g = segs.find(x => t < x.end);
-  if (g && g !== autoSeg && g.end - t < 6 && g.end - t > 4.5) { autoSeg = g; refreshCtx(); }
+  if (g && g !== autoSeg && t - g.start > .9 && g.end - t < 6 && g.end - t > 3.8) { autoSeg = g; refreshCtx(); }
 }
 // iPhone иногда пишет running, хотя часы звука стоят: тогда создаём звук заново
 function watchCtx() {
@@ -183,31 +245,40 @@ function watchCtx() {
   }
   ctxStall = 0; ctxRetried = false;
   if (Math.abs(ctx.currentTime - ctxBase - elapsed()) > .3) schedule();
+  else if (elapsed() > schedEnd - HORIZON / 2) addCues(schedEnd, schedEnd + HORIZON);
 }
-function schedule() {
-  clearNodes();
-  const now = elapsed(), base = ctx.currentTime + .03;
-  ctxBase = ctx.currentTime - now;
+let schedEnd = 0;
+const HORIZON = 120;
+function addCues(from, to) {
   for (const c of cues) {
-    if (c.t < now - .05) continue;
-    const at = base + Math.max(0, c.t - now), o = ctx.createOscillator(), g = ctx.createGain();
+    if (c.t < from || c.t >= to) continue;
+    const at = Math.max(ctx.currentTime + .03, ctxBase + c.t), o = ctx.createOscillator(), g = ctx.createGain();
     o.type = 'square'; o.frequency.value = c.f;
     g.gain.setValueAtTime(.25, at);
     g.gain.setValueAtTime(.25, at + c.d - .02);
     g.gain.linearRampToValueAtTime(0, at + c.d);
     o.connect(g).connect(ctx.destination); o.start(at); o.stop(at + c.d);
+    o.onended = () => { nodes = nodes.filter(x => x !== o); };
     nodes.push(o);
   }
+  schedEnd = to;
+}
+function schedule() {
+  clearNodes();
+  const now = elapsed();
+  ctxBase = ctx.currentTime - now;
+  addCues(now - .05, now + HORIZON);
 }
 // Дорожка всегда собирается с текущей секунды: перемотка на iPhone после чужого звука ненадёжна
 const RATE = 8000;
-let pcm = null, url = '', offset = 0, loading = false;
+let url = '', offset = 0, loading = false;
 let lost = false, stall = 0, lastCheck = 0, lastPos = 0, prevDrift = null, seekTried = false, played = 0;
 const trackPos = () => offset + audio.currentTime;
 function buildPcm() {
   pcm = new Int16Array(Math.ceil((TOTAL + 1.5) * RATE));
   // неслышимый шум, чтобы динамик и наушники не засыпали и не съедали первый сигнал
-  for (let i = 0; i < pcm.length; i++) pcm[i] = Math.random() * 16 - 8;
+  for (let i = 0; i < RATE; i++) pcm[i] = Math.random() * 16 - 8;
+  for (let n = RATE; n < pcm.length; n *= 2) pcm.copyWithin(n, 0, n);
   for (const c of cues) {
     const from = Math.round(c.t * RATE), len = Math.round(c.d * RATE);
     for (let i = 0; i < len; i++) {
@@ -243,7 +314,7 @@ async function soundOn(fresh) {
       if (running) schedule();
     } else {
       setSession('playback');
-      if (navigator.mediaSession && window.MediaMetadata) navigator.mediaSession.metadata = new MediaMetadata({ title: 'Табата 20/10' });
+      if (navigator.mediaSession && window.MediaMetadata) navigator.mediaSession.metadata = new MediaMetadata({ title: presetName() || 'Интервальный таймер' });
       loading = true;
       try { loadTrack(elapsed()); await audio.play(); } finally { loading = false; }
     }
@@ -261,7 +332,7 @@ const soundClock = () => sound === 'beep' ? (ctx ? ctx.currentTime : 0) : played
 audio.addEventListener('pause', () => {
   if (running && !audio.ended && !loading) { lost = true; log('Дорожку остановили снаружи'); status('Звук прерван. Коснитесь экрана, чтобы вернуть'); }
 });
-const quiet = t => cues.every(c => t < c.t - 1.2 || t > c.t + c.d + .2);
+const quiet = t => cues.every(c => t < c.t - .5 || t > c.t + c.d + .1);
 function syncTrack() {
   const now = Date.now(), dt = (now - lastCheck) / 1000;
   if (!running || sound !== 'track' || loading || audio.paused || audio.seeking || dt < .7) return;
@@ -317,14 +388,48 @@ $('start').onclick = () => {
     autoSeg = null; autoLogged = '';
     if (saved >= TOTAL) { saved = 0; entries = []; }
     startedAt = Date.now(); lastTick = Date.now(); running = true;
+    const act = document.activeElement; if (act && act.blur) act.blur();
     log((saved ? 'Продолжение' : 'Старт') + ', режим ' + SOUND[sound]);
     soundOn(true); hold();
   }
   save(); render();
 };
-$('reset').onclick = () => {
+function reset() {
   running = false; saved = 0; entries = []; hidden = null; soundOff(); letGo(); status(''); drawLog(); save(); render();
-};
+}
+$('reset').onclick = reset;
+
+function setCfg(c) {
+  const trimmed = plan(c);
+  reset();
+  if (trimmed) status('Максимум 60 минут, кругов стало ' + cfg.rounds);
+}
+for (const p of PRESETS) {
+  const b = document.createElement('button');
+  b.textContent = p.name; b.dataset.preset = p.name;
+  b.onclick = () => setCfg({ ...cfg, ...p });
+  $('presets').append(b);
+}
+for (const f of FIELDS) {
+  const row = document.createElement('div'); row.className = 'field';
+  const label = document.createElement('label'), input = document.createElement('input');
+  label.textContent = f.name; label.htmlFor = input.id = 'f-' + f.key;
+  input.type = 'number'; input.inputMode = 'numeric';
+  input.onfocus = () => input.select();
+  input.onkeydown = e => { if (e.key === 'Enter') input.blur(); };
+  input.onchange = () => setCfg({ ...cfg, [f.key]: input.value === '' ? cfg[f.key] : input.value });
+  const mk = (sign, text, word) => {
+    const b = document.createElement('button');
+    b.textContent = text; b.setAttribute('aria-label', word + ': ' + f.name);
+    b.onclick = () => {
+      const v = cfg[f.key], k = f.step;
+      setCfg({ ...cfg, [f.key]: sign > 0 ? (Math.floor(v / k) + 1) * k : (Math.ceil(v / k) - 1) * k });
+    };
+    return b;
+  };
+  row.append(label, mk(-1, '−', 'Меньше'), input, mk(1, '+', 'Больше'));
+  $('fields').append(row);
+}
 document.querySelectorAll('[data-sound]').forEach(b => b.onclick = () => { sound = b.dataset.sound; save(); render(); });
 
 function haptic(kind) {
@@ -334,15 +439,22 @@ function haptic(kind) {
 function render() {
   const t = elapsed(), g = segs.find(s => t < s.end), idle = !running && t === 0;
   $('start').textContent = running ? 'Пауза' : t >= TOTAL ? 'Ещё раз' : t ? 'Продолжить' : 'Старт';
-  document.querySelectorAll('[data-sound]').forEach(b => {
-    b.setAttribute('aria-pressed', b.dataset.sound === sound); b.disabled = !idle && t < TOTAL;
-  });
+  const setup = !running && (t === 0 || t >= TOTAL);
+  $('setup').hidden = $('soundbox').hidden = !setup;
+  if (setup) {
+    document.querySelectorAll('[data-sound]').forEach(b => b.setAttribute('aria-pressed', b.dataset.sound === sound));
+    document.querySelectorAll('[data-preset]').forEach(b => b.setAttribute('aria-pressed', b.dataset.preset === presetName()));
+    for (const f of FIELDS) $('f-' + f.key).value = cfg[f.key];
+  }
   document.body.dataset.phase = idle || !g ? 'idle' : g.type;
-  if (idle) { $('phase').textContent = 'Табата'; $('time').textContent = WORK; $('round').textContent = '8 кругов: 20 с работа, 10 с отдых'; return; }
-  if (!g) { $('phase').textContent = 'Готово'; $('time').textContent = '0'; $('round').textContent = '8 кругов из 8'; return; }
+  const show = (phase, time, round) => {
+    $('phase').textContent = phase; $('time').textContent = time; $('round').textContent = round;
+    $('time').classList.toggle('long', String(time).length > 2);
+  };
+  if (idle) return show(presetName() || 'Своя тренировка', clock(lengthOf(cfg)), planText());
+  if (!g) return show('Готово', clock(lengthOf(cfg)), planText());
   const left = Math.ceil(g.end - t);
-  $('phase').textContent = LABEL[g.type]; $('time').textContent = left;
-  $('round').textContent = 'Круг ' + g.round + ' из ' + ROUNDS;
+  show(LABEL[g.type], left > 99 ? clock(left) : left, 'Круг ' + g.round + ' из ' + cfg.rounds);
   const id = g.start * 100 + left;
   if (running && id !== lastSecond) {
     if (left === g.end - g.start && g.start) haptic('phase'); else if (left <= 3) haptic('tick');
@@ -353,7 +465,7 @@ function tick() {
   const now = Date.now(), gap = now - lastTick; lastTick = now;
   if (!running) return;
   if (gap > 3000) log('Страница замирала на ' + Math.round(gap / 1000) + ' с');
-  if (elapsed() >= TOTAL) { log('Готово, все 8 кругов'); saved = TOTAL; running = false; letGo(); save(); status(''); }
+  if (elapsed() >= TOTAL) { log('Готово: ' + planText()); saved = TOTAL; running = false; letGo(); save(); status(''); }
   else { syncTrack(); watchCtx(); autoRefresh(); }
   render();
 }
@@ -397,11 +509,14 @@ $('copy').onclick = async () => {
   setTimeout(() => $('copy').textContent = 'Скопировать результат', 1500);
 };
 
+plan(cfg);
 // Восстановление, если страницу выгрузили из памяти
 try {
   const s = JSON.parse(localStorage.getItem(KEY));
   if (s) {
+    if (s.cfg) plan(s.cfg);
     ({ running, startedAt, saved, sound, entries } = s);
+    if (!running && saved >= TOTAL) saved = 0;
     drawLog();
     if (running) { log('Страница загрузилась заново, отсчёт восстановлен'); status('Коснитесь экрана, чтобы вернуть звук'); hold(); }
   }

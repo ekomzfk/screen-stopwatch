@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>Интервальный таймер</title>
-<script async src="https://telegram.org/js/telegram-web-app.js" onload="initTelegram()"></script>
+<script async src="https://telegram.org/js/telegram-web-app.js" onload="window.initTelegram && initTelegram()"></script>
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body {
@@ -18,7 +18,7 @@
     max-width: 520px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px;
     padding: 20px 18px calc(24px + env(safe-area-inset-bottom));
   }
-  #phase { text-align: center; font-size: 30px; font-weight: 700; }
+  #phase { overflow-wrap: anywhere; line-height: 1.15; text-align: center; font-size: 30px; font-weight: 700; }
   #time {
     text-align: center; font-size: clamp(150px, 52vw, 270px); font-weight: 800; line-height: .95;
     font-variant-numeric: tabular-nums; letter-spacing: -.04em;
@@ -38,6 +38,24 @@
   }
   .field input::-webkit-inner-spin-button, .step input::-webkit-inner-spin-button { display: none; }
   .field input:focus, .step input:focus { outline: none; border-color: #fff; }
+  .text {
+    width: 100%; min-width: 0; height: 46px; padding: 0 12px; font: inherit; font-size: 17px; color: #fff;
+    background: #101412; border: 1px solid #4a564e; border-radius: 10px;
+  }
+  .text::placeholder { color: #a9b5ab; }
+  .text:focus { outline: none; border-color: #fff; }
+  .head .text { flex: 1; font-weight: 700; }
+  .exercise { padding: 2px 0 10px; }
+  #saved { display: grid; gap: 8px; margin-bottom: 16px; }
+  .item { display: flex; gap: 8px; }
+  .item button { min-height: 52px; padding: 8px 14px; }
+  .item .open { flex: 1; min-width: 0; text-align: left; overflow-wrap: anywhere; border: 2px solid transparent; }
+  .item .open[aria-pressed=true] { border-color: #fff; }
+  .item small { display: block; font-size: 14px; opacity: .85; }
+  #savebox { margin-top: 16px; }
+  #savebox .row { gap: 8px; }
+  #savebox .row button { flex: none; min-height: 46px; padding: 0 16px; font-size: 16px; }
+  #savemsg { min-height: 1.4em; margin-top: 6px; font-size: 15px; }
   #next { text-align: center; min-height: 1.4em; font-size: 18px; opacity: .85; }
   .tabs { display: flex; gap: 8px; margin: 10px 0 12px; }
   .tabs button { flex: 1; min-height: 48px; border: 2px solid transparent; font-weight: 600; }
@@ -92,6 +110,10 @@
   </div>
   <div id="status" aria-live="polite"></div>
   <div id="setup">
+    <div id="savedbox" hidden>
+      <h2>Мои тренировки</h2>
+      <div id="saved"></div>
+    </div>
     <div id="prepfield"></div>
     <div class="tabs" role="tablist">
       <button role="tab" data-tab="simple">Простая</button>
@@ -104,6 +126,13 @@
     <div id="custom">
       <div id="blocks"></div>
       <button id="addblock">+ Добавить блок</button>
+    </div>
+    <div id="savebox">
+      <div class="row">
+        <input id="wname" class="text" maxlength="40" placeholder="Название тренировки" aria-label="Название тренировки" autocomplete="off" enterkeyhint="done">
+        <button id="savebtn">Сохранить</button>
+      </div>
+      <div id="savemsg" aria-live="polite"></div>
     </div>
   </div>
   <div id="soundbox">
@@ -123,7 +152,7 @@
 <audio id="track" preload="auto"></audio>
 
 <script>
-const VERSION = 'таймер v7';
+const VERSION = 'таймер v8';
 // min 5 с: иначе не помещается отсчёт 3-2-1
 const FIELDS = [
   { key: 'prep', name: 'Подготовка, с', min: 5, max: 60, step: 5 },
@@ -147,8 +176,9 @@ const $ = id => document.getElementById(id);
 // Фазы и сигналы: всё в секундах от старта
 const W = s => ({ k: 'work', s }), R = s => ({ k: 'rest', s });
 let lastSeg = null;
+const label = v => String(v == null ? '' : v).replace(/\s+/g, ' ').trim().slice(0, 40);
 let cfg = {
-  mode: 'simple', work: 20, rest: 10, rounds: 8, prep: 10,
+  name: '', mode: 'simple', work: 20, rest: 10, rounds: 8, prep: 10,
   blocks: [{ rounds: 3, steps: [W(30), R(30), W(20), R(20)], after: 60 }],
 }, segs = [], cues = [], TOTAL = 0;
 const clamp = (v, min, max, was) => {
@@ -156,8 +186,8 @@ const clamp = (v, min, max, was) => {
   return Math.min(max, Math.max(min, v !== '' && Number.isFinite(n) ? n : was));
 };
 const cleanBlocks = list => list.slice(0, 20).map(b => ({
-  rounds: clamp(b.rounds, 1, 99, 1), after: clamp(b.after, 5, 600, 60),
-  steps: b.steps.slice(0, 20).map(x => ({ k: x.k === 'rest' ? 'rest' : 'work', s: clamp(x.s, 5, 600, 30) })),
+  name: label(b.name), rounds: clamp(b.rounds, 1, 99, 1), after: clamp(b.after, 5, 600, 60),
+  steps: b.steps.slice(0, 20).map(x => ({ k: x.k === 'rest' ? 'rest' : 'work', s: clamp(x.s, 5, 600, 30), name: label(x.name) })),
 })).filter(b => b.steps.length);
 function clean(c) {
   const out = {};
@@ -168,6 +198,7 @@ function clean(c) {
   if (out.rest > 0 && out.rest < 5) out.rest = 5;
   out.mode = c.mode === 'custom' ? 'custom' : 'simple';
   out.blocks = cfg.blocks;
+  out.name = label(c.name);
   return out;
 }
 // Последний отдых блока заменяет перерыв, а в самом конце тренировки отдых не нужен
@@ -177,8 +208,8 @@ function buildSegs(c) {
   const out = [{ type: 'prep', start: 0, end: c.prep }];
   const push = (type, sec, info) => { const s = out[out.length - 1].end; out.push({ type, start: s, end: s + sec, ...info }); };
   blocks.forEach((b, i) => {
-    const info = { block: i + 1, blocks: blocks.length, rounds: b.rounds };
-    for (let n = 1; n <= b.rounds; n++) for (const x of b.steps) push(x.k, x.s, { ...info, round: n });
+    const info = { title: b.name, block: i + 1, blocks: blocks.length, rounds: b.rounds };
+    for (let n = 1; n <= b.rounds; n++) for (const x of b.steps) push(x.k, x.s, { ...info, round: n, name: x.k === 'work' ? x.name : '' });
     while (out.length > 2 && out[out.length - 1].type === 'rest') out.pop();
     if (i < blocks.length - 1) push('pause', b.after, { ...info, round: b.rounds });
   });
@@ -372,7 +403,7 @@ async function soundOn(fresh) {
       if (running) schedule();
     } else {
       setSession('playback');
-      if (navigator.mediaSession && window.MediaMetadata) navigator.mediaSession.metadata = new MediaMetadata({ title: presetName() || 'Интервальный таймер' });
+      if (navigator.mediaSession && window.MediaMetadata) navigator.mediaSession.metadata = new MediaMetadata({ title: cfg.name || presetName() || 'Интервальный таймер' });
       loading = true;
       try { loadTrack(elapsed()); await audio.play(); } finally { loading = false; }
     }
@@ -472,7 +503,7 @@ function setCfg(c) {
 for (const p of PRESETS) {
   const b = document.createElement('button');
   b.textContent = p.name; b.dataset.preset = p.name;
-  b.onclick = () => setCfg({ ...cfg, ...p });
+  b.onclick = () => setCfg({ ...cfg, ...p, name: '' });
   $('presets').append(b);
 }
 function el(tag, props, ...kids) {
@@ -516,12 +547,19 @@ function edit(change, redraw) {
   if (over) status('Не больше 60 минут на тренировку');
   if (over || redraw) drawBlocks();
 }
+function textInput(value, hint, set) {
+  const e = el('input', { className: 'text', value: value || '', placeholder: hint, maxLength: 40, autocomplete: 'off', enterKeyHint: 'done' });
+  e.setAttribute('aria-label', hint);
+  e.onkeydown = k => { if (k.key === 'Enter') e.blur(); };
+  e.onchange = () => { e.value = label(e.value); set(e.value); };
+  return e;
+}
 function drawBlocks() {
   const list = cfg.blocks, box = $('blocks'), kind = { work: 'Работа', rest: 'Отдых' };
   box.replaceChildren();
   list.forEach((b, i) => {
     const title = 'Блок ' + (i + 1);
-    const head = el('div', { className: 'head' }, el('b', { textContent: title }),
+    const head = el('div', { className: 'head' }, textInput(b.name, title, v => edit(() => { b.name = v; })),
       el('button', { textContent: 'Копия', disabled: list.length >= 20, onclick: () => edit(() => list.splice(i + 1, 0, copyBlocks()[i]), true) }));
     if (list.length > 1) head.append(el('button', { textContent: 'Удалить', onclick: () => edit(() => list.splice(i, 1), true) }));
     const card = el('div', { className: 'block' }, head,
@@ -531,16 +569,17 @@ function drawBlocks() {
       type.dataset.kind = x.k;
       type.setAttribute('aria-label', kind[x.k] + ', нажмите, чтобы сменить');
       type.onclick = () => edit(() => { x.k = x.k === 'work' ? 'rest' : 'work'; }, true);
-      const label = title + ', интервал ' + (n + 1);
-      const st = stepper(label, 5, () => x.s, v => edit(() => { x.s = clamp(v, 5, 600, x.s); }));
-      st.input.setAttribute('aria-label', label + ', секунды');
+      const where = title + ', интервал ' + (n + 1);
+      const st = stepper(where, 5, () => x.s, v => edit(() => { x.s = clamp(v, 5, 600, x.s); }));
+      st.input.setAttribute('aria-label', where + ', секунды');
       const row = el('div', { className: 'step' }, type, ...st.parts);
       if (b.steps.length > 1) {
         const del = el('button', { className: 'del', textContent: '×', onclick: () => edit(() => b.steps.splice(n, 1), true) });
-        del.setAttribute('aria-label', 'Удалить: ' + label);
+        del.setAttribute('aria-label', 'Удалить: ' + where);
         row.append(del);
       }
       card.append(row);
+      if (x.k === 'work') card.append(el('div', { className: 'exercise' }, textInput(x.name, 'Упражнение', v => edit(() => { x.name = v; }))));
     });
     if (b.steps.length < 20) card.append(el('div', { className: 'add' },
       el('button', { textContent: '+ Работа', onclick: () => edit(() => b.steps.push(W(30)), true) }),
@@ -554,6 +593,116 @@ function drawBlocks() {
   $('addblock').hidden = list.length >= 20;
 }
 $('addblock').onclick = () => edit(() => cfg.blocks.push({ rounds: 3, steps: [W(30), R(30)], after: 60 }), true);
+
+// ---------- мои тренировки ----------
+// Хранятся в облаке Telegram, на телефоне лежит копия. p: ещё не отправлено в облако
+const STORE = 'tabata-workouts', PREFIX = 'w_';
+let workouts = {}, queue = Promise.resolve();
+try { workouts = JSON.parse(localStorage.getItem(STORE)) || {}; } catch (e) {}
+function keepLocal() { try { localStorage.setItem(STORE, JSON.stringify(workouts)); return true; } catch (e) { return false; } }
+function cloud() {
+  const tg = window.Telegram && window.Telegram.WebApp;
+  return tg && tg.platform && tg.platform !== 'unknown' && tg.isVersionAtLeast('6.9') ? tg.CloudStorage : null;
+}
+const call = (method, ...args) => new Promise((ok, no) => {
+  setTimeout(() => no(new Error('нет ответа')), 8000);
+  cloud()[method](...args, (err, res) => err ? no(new Error(String(err))) : ok(res));
+});
+const pack = c => JSON.stringify(c.mode === 'custom'
+  ? { v: 1, n: c.name, p: c.prep, b: c.blocks.map(b => [b.name || '', b.rounds, b.after, b.steps.map(x => [x.k === 'work' ? 1 : 0, x.s, x.name || ''])]) }
+  : { v: 1, n: c.name, p: c.prep, i: [c.work, c.rest, c.rounds] });
+function unpack(text) {
+  const d = JSON.parse(text);
+  if (d.b) {
+    const blocks = cleanBlocks(d.b.map(b => ({ name: b[0], rounds: b[1], after: b[2], steps: b[3].map(x => ({ k: x[0] ? 'work' : 'rest', s: x[1], name: x[2] })) })));
+    if (!blocks.length) throw new Error('пусто');
+    return { ...cfg, name: d.n, prep: d.p, mode: 'custom', blocks };
+  }
+  return { ...cfg, name: d.n, prep: d.p, mode: 'simple', work: d.i[0], rest: d.i[1], rounds: d.i[2] };
+}
+const list = () => Object.keys(workouts).sort().flatMap(id => {
+  try { return [{ id, text: workouts[id].t, c: unpack(workouts[id].t) }]; } catch (e) { return []; }
+});
+const same = name => list().find(w => w.c.name.toLowerCase() === label(name).toLowerCase());
+const say = t => { $('savemsg').textContent = t; };
+// Первое касание спрашивает, второе в течение 3 секунд выполняет
+function twoTap(b, ask, run) {
+  if (b.dataset.ask) return run();
+  const old = [...b.childNodes];
+  b.dataset.ask = '1'; b.replaceChildren(ask);
+  setTimeout(() => { if (b.isConnected && b.dataset.ask) { delete b.dataset.ask; b.replaceChildren(...old); } }, 3000);
+}
+let savedView = '';
+function drawSaved() {
+  const all = list(), now = pack(cfg), view = JSON.stringify([workouts, now]);
+  $('savebtn').textContent = $('wname').value.trim() && same($('wname').value) ? 'Обновить' : 'Сохранить';
+  if (view === savedView) return;
+  savedView = view;
+  $('savedbox').hidden = !all.length;
+  $('saved').replaceChildren(...all.map(w => {
+    const open = el('button', { className: 'open' }, w.c.name,
+      el('small', { textContent: clock(lengthOf(w.c)) + (w.c.mode === 'custom' ? ', ' + plural(w.c.blocks.length, 'блок', 'блока', 'блоков') : ', ' + w.c.work + '/' + w.c.rest + ' × ' + w.c.rounds) }));
+    open.setAttribute('aria-pressed', w.text === now);
+    const go = () => { cfg.blocks = w.c.blocks; setCfg(w.c); drawBlocks(); say(''); };
+    // несохранённую сборку не выбрасываем молча
+    const dirty = cfg.mode === 'custom' && now !== firstPack && !all.some(x => x.text === now);
+    open.onclick = () => dirty ? twoTap(open, 'Заменить несохранённую тренировку?', go) : go();
+    const del = el('button', { textContent: '×' });
+    del.setAttribute('aria-label', 'Удалить тренировку: ' + w.c.name);
+    del.onclick = () => twoTap(del, 'Удалить?', () => removeWorkout(w));
+    return el('div', { className: 'item' }, open, del);
+  }));
+}
+function saveWorkout() {
+  const name = label($('wname').value);
+  if (!name) { say('Введите название'); $('wname').focus(); return; }
+  cfg.name = name;
+  const text = pack(cfg), old = same(name), id = old ? old.id : Date.now().toString(36);
+  if (text.length > 4000) return say('Слишком большая тренировка. Сократите названия или число интервалов');
+  workouts[id] = { t: text, p: 1 };
+  const local = keepLocal();
+  save(); render();
+  if (!cloud()) return say(local ? 'Сохранено только на этом устройстве' : 'Сохранить не удалось');
+  say('Сохраняю…');
+  queue = queue.then(async () => {
+    try {
+      await call('setItem', PREFIX + id, text);
+      if (workouts[id] && workouts[id].t === text) delete workouts[id].p;
+      keepLocal(); say('Сохранено в Telegram');
+    } catch (e) { say(local ? 'Telegram не ответил. Сохранено на этом устройстве, отправлю позже' : 'Сохранить не удалось'); }
+  });
+}
+function removeWorkout(w) {
+  queue = queue.then(async () => {
+    try {
+      if (cloud()) await call('removeItem', PREFIX + w.id);
+      delete workouts[w.id]; keepLocal(); render(); say('Удалено: ' + w.c.name);
+    } catch (e) { savedView = ''; render(); say('Удалить не удалось, попробуйте ещё раз'); }
+  });
+}
+function syncWorkouts() {
+  if (!cloud()) return;
+  queue = queue.then(async () => {
+    try {
+      const keys = (await call('getKeys')).filter(k => k.startsWith(PREFIX));
+      const got = keys.length ? await call('getItems', keys) : {}, fresh = {};
+      for (const k of keys) if (got[k]) fresh[k.slice(PREFIX.length)] = { t: got[k] };
+      for (const id in workouts) if (workouts[id].p) fresh[id] = workouts[id];
+      workouts = fresh; keepLocal(); render();
+      for (const id in workouts) if (workouts[id].p) {
+        const text = workouts[id].t;
+        await call('setItem', PREFIX + id, text);
+        if (workouts[id] && workouts[id].t === text) delete workouts[id].p;
+      }
+      keepLocal();
+    } catch (e) { log('Облако Telegram недоступно: ' + e.message); }
+  });
+}
+$('savebtn').onclick = saveWorkout;
+$('wname').oninput = () => { say(''); drawSaved(); };
+$('wname').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
+$('wname').onchange = () => { cfg.name = label($('wname').value); save(); render(); };
+const firstPack = pack({ ...cfg, mode: 'custom' });
 
 document.querySelectorAll('[data-sound]').forEach(b => b.onclick = () => { sound = b.dataset.sound; save(); render(); });
 
@@ -573,6 +722,8 @@ function render() {
     for (const f of FIELDS) $('f-' + f.key).value = cfg[f.key];
     document.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === cfg.mode));
     $('simple').hidden = cfg.mode !== 'simple'; $('custom').hidden = cfg.mode !== 'custom';
+    if (document.activeElement !== $('wname')) $('wname').value = cfg.name;
+    drawSaved();
   }
   document.body.dataset.phase = idle || !g ? 'idle' : g.type;
   $('next').textContent = '';
@@ -580,13 +731,13 @@ function render() {
     $('phase').textContent = phase; $('time').textContent = time; $('round').textContent = round;
     $('time').classList.toggle('long', String(time).length > 2);
   };
-  if (idle) return show(presetName() || (cfg.mode === 'custom' ? 'Своя тренировка' : 'Свои интервалы'), clock(lengthOf(cfg)), planText());
+  if (idle) return show(cfg.name || presetName() || (cfg.mode === 'custom' ? 'Своя тренировка' : 'Свои интервалы'), clock(lengthOf(cfg)), planText());
   if (!g) return show('Готово', clock(lengthOf(cfg)), planText());
   const left = Math.ceil(g.end - t);
-  const place = (g.blocks > 1 ? 'Блок ' + g.block + ' из ' + g.blocks + ', круг ' : 'Круг ') + g.round + ' из ' + g.rounds;
-  show(LABEL[g.type], left > 99 ? clock(left) : left, g.type === 'prep' ? planText() : place);
+  const place = (g.title ? g.title + ', круг ' : g.blocks > 1 ? 'Блок ' + g.block + ' из ' + g.blocks + ', круг ' : 'Круг ') + g.round + ' из ' + g.rounds;
+  show(g.name || LABEL[g.type], left > 99 ? clock(left) : left, g.type === 'prep' ? planText() : place);
   const next = segs[segs.indexOf(g) + 1];
-  $('next').textContent = next ? 'Дальше: ' + LABEL[next.type].toLowerCase() + ', ' + (next.end - next.start) + ' с' : 'Последний подход';
+  $('next').textContent = next ? 'Дальше: ' + (next.name || LABEL[next.type].toLowerCase()) + ', ' + (next.end - next.start) + ' с' : 'Последний подход';
   if (!running) return;
   if (g !== lastSeg) {
     if (lastSeg) haptic('phase', g.type);
@@ -628,10 +779,14 @@ function envText() {
   const tg = window.Telegram && window.Telegram.WebApp, inTg = tg && tg.platform && tg.platform !== 'unknown';
   return VERSION + '. ' + (inTg ? 'Telegram: ' + tg.platform + ', версия ' + tg.version : 'Открыто не как мини-приложение Telegram') + '.';
 }
+let tgReady = false;
 function initTelegram() {
+  if (tgReady) return;
+  tgReady = true;
   const tg = window.Telegram && window.Telegram.WebApp;
   try { tg.ready(); tg.expand(); if (tg.isVersionAtLeast('7.7')) tg.disableVerticalSwipes(); } catch (e) {}
   $('env').textContent = envText();
+  syncWorkouts();
 }
 $('copy').onclick = async () => {
   const text = [envText(), navigator.userAgent, ...entries].join('\n');
@@ -662,6 +817,7 @@ try {
 $('env').textContent = envText();
 drawBlocks();
 render();
+if (window.Telegram && window.Telegram.WebApp) initTelegram();
 </script>
 </body>
 </html>
